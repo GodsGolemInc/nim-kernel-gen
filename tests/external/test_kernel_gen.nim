@@ -784,3 +784,80 @@ suite "consts follow the export mark":
     check "call deviceKernelModule() at module level" in o
     check "only allowed at top level" notin o
     check "AssertionDefect" notin o
+
+
+# --- GLSL ---------------------------------------------------
+
+proc findGlslc(): string =
+  ## $GLSLC, glslc on PATH, or the Android NDK's (shaderc); "" when none.
+  if existsEnv("GLSLC"): return getEnv("GLSLC")
+  let onPath = findExe("glslc")
+  if onPath.len > 0: return onPath
+  for ndk in [getEnv("ANDROID_NDK_HOME"), "/opt/homebrew/share/android-ndk"]:
+    for host in ["darwin-x86_64", "linux-x86_64"]:
+      let p = ndk / "shader-tools" / host / "glslc"
+      if ndk.len > 0 and fileExists(p): return p
+  ""
+
+proc glslCompiles(glslc, src, name, defines: string): tuple[output: string, exitCode: int] =
+  createDir(genDir)
+  let path = genDir / name & ".comp"
+  writeFile(path, src)
+  run(quoteShell(glslc) & " --target-env=vulkan1.2 -fshader-stage=compute " & defines &
+    " -o " & quoteShell(genDir / name & ".spv") & " " & quoteShell(path))
+
+proc kernelPart(src: string): string =
+  ## A standalone GLSL kernel without its header and prelude.
+  let at = src.find(glslPrelude)
+  doAssert at >= 0
+  src.substr(at + glslPrelude.len)
+
+suite "GLSL target":
+
+  # SPEC: KERNELGEN-25
+  test "Given every test kernel's GLSL, the deviceKernels fragment and the deviceFunctions When compiled with glslc for Vulkan 1.2 Then each compiles":
+    let glslc = findGlslc()
+    if glslc.len == 0:
+      skip()
+    else:
+      for (name, src) in [("unaryForward", unaryForwardGlsl), ("unaryBackward", unaryBackwardGlsl),
+                          ("mulAdd", mulAddGlsl), ("reluRecorded", reluRecordedGlsl),
+                          ("doubled", doubledGlsl), ("truncated", truncatedGlsl),
+                          ("positions", positionsGlsl), ("binaryStrided", binaryStridedGlsl),
+                          ("filledPublic", filledPublicGlsl)]:
+        let (o, c) = glslCompiles(glslc, src, name, "")
+        checkpoint(name & ": " & o)
+        check c == 0
+      for kernel in ["positions", "binaryStrided"]:
+        let (o, c) = glslCompiles(glslc, glslHeader & glslPrelude & layoutLibGlsl,
+          "layoutLib_" & kernel, "-DK_" & kernel)
+        checkpoint(kernel & ": " & o)
+        check c == 0
+      for (name, src) in [("unaryLib", unaryLibGlsl), ("fmaLib", fmaLibGlsl)]:
+        let (o, c) = glslCompiles(glslc, glslHeader & glslPrelude & src & "\nvoid main() {}\n",
+          name, "")
+        checkpoint(name & ": " & o)
+        check c == 0
+
+  # SPEC: KERNELGEN-26
+  test "Given the GLSL of kernels that divide, take square roots and exponentials When read Then they call the prelude's kg_div, kg_sqrt and kg_exp and never the built-ins":
+    let body = kernelPart(unaryForwardGlsl) & kernelPart(unaryBackwardGlsl)
+    for name in ["kg_div(", "kg_sqrt(", "kg_exp(", "kg_log(", "kg_tanh("]:
+      check name in body
+    for builtin in [" / ", " sqrt(", "(sqrt(", " exp(", "(exp(", " log(", "(log(", "inversesqrt"]:
+      checkpoint(builtin)
+      check builtin notin body.replace("kg_", "kg")
+
+  # SPEC: KERNELGEN-27
+  test "Given a kernel parameter named like a GLSL built-in (floor) When generated Then only the GLSL source renames it":
+    check "float v_floor = kg_A.v_floor;" in unaryForwardGlsl
+    check "constant float& floor [[buffer(" in unaryForwardMetal
+    check unaryForwardParams.mapIt(it.name).contains("floor")
+
+  # SPEC: KERNELGEN-28
+  test "Given a helper that compares floats (max) When generated Then GLSL compares them through kg_le and kg_eq and Metal with the operators":
+    check "result = ((kg_le(y, x) || (!kg_eq(y, y))) ? x : y);" in unaryForwardGlsl
+    check "result = (((y <= x) || (!(y == y))) ? x : y);" in unaryForwardMetal
+    for op in [" <= ", " < ", " == "]:
+      checkpoint(op)
+      check op notin kernelPart(unaryForwardGlsl).replace("kg_", "kg")

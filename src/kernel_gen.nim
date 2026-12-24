@@ -1,5 +1,5 @@
 ## nim-kernel-gen: one typed Nim proc becomes the CPU proc it already is,
-## plus the Metal and CUDA source of the same body as a device kernel.
+## plus the Metal, CUDA and GLSL (Vulkan) source of the same body as a device kernel.
 ##
 ## ```nim
 ## proc axpy(a: float32, x: openArray[float32], y: var openArray[float32],
@@ -7,7 +7,7 @@
 ##   y[i] = a * x[i] + y[i]
 ## ```
 ##
-## adds `axpyMetal`, `axpyCuda` (source strings) and `axpyParams` (the
+## adds `axpyMetal`, `axpyCuda`, `axpyGlsl` (source strings) and `axpyParams` (the
 ## kernel's argument list). The supported subset, the function table and the
 ## compile settings are in README.md.
 
@@ -105,7 +105,7 @@ iterator threadIndices*(n: Natural): ThreadIndex {.raises: [].} =
 # --- generator (compile time) ---------------------------------------------
 
 type
-  Target = enum tMetal, tCuda
+  Target = enum tMetal, tCuda, tGlsl
 
   Gen = object
     tgt: Target
@@ -117,6 +117,7 @@ type
     inKernel: bool
     needRead: bool                  # emit kg_read (a kernel with a NaN record)
     needLayout: bool                # emit kg_Layout and kg_at
+    temps: int                      # GLSL: temporaries made for bool buffer stores
 
 const reserved = [
   "auto", "bool", "break", "case", "char", "class", "const", "constant", "continue",
@@ -128,6 +129,19 @@ const reserved = [
   "true", "typedef", "uchar", "uint", "ulong", "union", "unsigned", "ushort", "using",
   "vertex", "virtual", "void", "volatile", "while", "result", "NAN", "INFINITY",
   "blockIdx", "blockDim", "threadIdx", "gridDim", "warpSize"]
+
+const glslReserved = [
+  # GLSL 4.60's keywords and reserved words that are not C's, MSL's or CUDA's above, and
+  # the names the GLSL kernels' `main` declares.
+  "active", "atomic_uint", "attribute", "buffer", "centroid", "coherent", "common", "dvec",
+  "external", "filter", "flat", "highp", "in", "inout", "input", "interface", "invariant",
+  "layout", "lowp", "main", "mediump", "noinline", "noperspective", "out", "output",
+  "partition", "patch", "precision", "readonly", "resource", "restrict", "sample",
+  "samplerBuffer", "shared", "smooth", "subroutine", "superp", "uniform", "varying",
+  "writeonly", "discard", "lowp", "demote", "terminateInvocation", "int8_t", "uint8_t",
+  "int16_t", "uint16_t", "int64_t", "uint64_t", "float16_t", "isnan", "isinf",
+  # Built-in functions the generated code calls: a parameter of the same name would hide them.
+  "abs", "floor", "ceil", "uintBitsToFloat", "floatBitsToUint", "ldexp"]
 
 proc where(g: Gen): string =
   if g.path.len == 0: "" else: " (in " & g.path.join(" -> ") & ")"
@@ -146,6 +160,15 @@ proc cName(g: Gen, s: NimNode): string =
                "ulong", "half", "float", "double"]:
     if name.startsWith(base) and name.len > base.len and name[base.len] in {'2'..'4'}:
       vector = true
+  if g.tgt == tGlsl:
+    # GLSL's vector and matrix types (`vec3`, `ivec2`, `mat4`, `dmat2x3`, ...) and its `gl_` names.
+    var letters = 0
+    while letters < name.len and name[letters] in Letters: inc letters
+    if letters < name.len and name[letters] in {'2'..'4'} and
+        name.substr(0, letters - 1) in ["vec", "ivec", "uvec", "bvec", "dvec", "mat", "dmat",
+          "i8vec", "u8vec", "i16vec", "u16vec", "i64vec", "u64vec", "f16vec", "f32vec", "f64vec"]:
+      vector = true
+    if name in glslReserved or name.startsWith("gl_"): vector = true
   if name in reserved or name.startsWith("kg_") or name.startsWith("__") or vector:
     "v_" & name
   else: name
@@ -180,7 +203,10 @@ proc cType(g: Gen, t: NimNode, at: NimNode): string =
   ## The C type of a scalar, a local or an expression.
   let s = typeName(t)
   if s == "int":
-    return (if g.tgt == tMetal: "long" else: "long long")
+    return (case g.tgt
+            of tMetal: "long"
+            of tCuda: "long long"
+            of tGlsl: "int64_t")
   if s == "Element": return "int"
   if s == "Layout":
     g.fail("a `Layout` is a kernel parameter only (pass it to `at`)", at)
@@ -195,8 +221,13 @@ proc cType(g: Gen, t: NimNode, at: NimNode): string =
   case g.scalarKind(t, at)
   of skFloat32: "float"
   of skInt32: "int"
-  of skUInt32: (if g.tgt == tMetal: "uint" else: "unsigned int")
+  of skUInt32: (if g.tgt == tCuda: "unsigned int" else: "uint")
   of skBool: "bool"
+
+proc castTo(g: Gen, ty, inner: string): string =
+  ## A conversion: C's cast, GLSL's constructor.
+  if g.tgt == tGlsl: "(" & ty & "(" & inner & "))"
+  else: "((" & ty & ")(" & inner & "))"
 
 # --- literals ---------------------------------------------------------------
 
@@ -243,10 +274,23 @@ proc litText(g: Gen, v: ConstVal, t: NimNode, at: NimNode): string =
     return (if v.i != 0: "true" else: "false")
   if ty == "float32":
     let f = float32(if v.kind == ckFloat: v.f else: float64(v.i))
-    # NVRTC compiles without headers, so CUDA spells the special values by their bits.
-    if f != f: return (if g.tgt == tMetal: "NAN" else: "__int_as_float(0x7fc00000)")
-    if f == Inf: return (if g.tgt == tMetal: "INFINITY" else: "__int_as_float(0x7f800000)")
-    if f == NegInf: return (if g.tgt == tMetal: "(-INFINITY)" else: "(-__int_as_float(0x7f800000))")
+    # NVRTC compiles without headers, so CUDA spells the special values by their bits;
+    # GLSL has no names for them.
+    if f != f:
+      return (case g.tgt
+              of tMetal: "NAN"
+              of tCuda: "__int_as_float(0x7fc00000)"
+              of tGlsl: "uintBitsToFloat(0x7fc00000u)")
+    if f == Inf:
+      return (case g.tgt
+              of tMetal: "INFINITY"
+              of tCuda: "__int_as_float(0x7f800000)"
+              of tGlsl: "uintBitsToFloat(0x7f800000u)")
+    if f == NegInf:
+      return (case g.tgt
+              of tMetal: "(-INFINITY)"
+              of tCuda: "(-__int_as_float(0x7f800000))"
+              of tGlsl: "(-uintBitsToFloat(0x7f800000u))")
     # 9 significant digits round-trip a float32.
     return "(" & formatFloat(float64(f), ffScientific, 8) & "f)"
   discard g.cType(t, at)   # rejects float64 and host types
@@ -254,7 +298,7 @@ proc litText(g: Gen, v: ConstVal, t: NimNode, at: NimNode): string =
   let digits = $v.i
   let suffix =
     if ty == "uint32": "u"
-    elif ty == "int": "LL"
+    elif ty == "int": (if g.tgt == tGlsl: "l" else: "LL")
     else: ""
   "(" & digits & suffix & ")"
 
@@ -377,6 +421,19 @@ proc mathName(g: Gen, name: string): string =
     of "floor": "floorf"
     of "ceil": "ceilf"
     else: ""
+  of tGlsl:
+    # GLSL's division and square root are not correctly rounded and its exp, log and tanh
+    # bounds are the Vulkan spec's; `glslPrelude` defines these.
+    case name
+    of "exp": "kg_exp"
+    of "ln": "kg_log"
+    of "tanh": "kg_tanh"
+    of "sqrt": "kg_sqrt"
+    of "abs": "abs"
+    of "copySign": "kg_copysign"
+    of "floor": "floor"
+    of "ceil": "ceil"
+    else: ""
 
 proc sameRoutine(callee, bound: NimNode): bool =
   ## `callee` is `bound`, or an instance of the generic `bound` (system's
@@ -444,13 +501,30 @@ proc emitCall(g: var Gen, n: NimNode): string =
   var args: seq[string]
   for k in 1 ..< n.len: args.add g.emitExpr(n[k])
   if isMath: return g.mathName(name) & "(" & args.join(", ") & ")"
+  if g.tgt == tGlsl and name in ["<", "<=", "=="] and args.len == 2 and
+      typeName(n[1].getTypeInst) == "float32":
+    # IEEE's comparisons in integers (`glslPrelude`): Mali's driver turns a select on a float
+    # comparison into max or min and loses the sign of a zero, SignedZeroInfNanPreserve
+    # notwithstanding [measured 2026-12-16, Pixel 6: relu(-0) gave +0, also with the select
+    # made on the bits]. With no float comparison there is nothing to turn into max.
+    let fn = case name
+             of "<": "kg_lt"
+             of "<=": "kg_le"
+             else: "kg_eq"
+    return fn & "(" & args[0] & ", " & args[1] & ")"
   case name
-  of "+", "-", "*", "/", "<", "<=", "==":
+  of "/":
+    if g.tgt == tGlsl and args.len == 2: return "kg_div(" & args[0] & ", " & args[1] & ")"
+    if args.len == 2: return "(" & args[0] & " / " & args[1] & ")"
+  of "+", "-", "*", "<", "<=", "==":
     if args.len == 2: return "(" & args[0] & " " & name & " " & args[1] & ")"
     if args.len == 1 and name == "-": return "(-" & args[0] & ")"
     if args.len == 1 and name == "+": return args[0]
   of "div": return "(" & args[0] & " / " & args[1] & ")"
-  of "mod": return "(" & args[0] & " % " & args[1] & ")"
+  of "mod":
+    # GLSL's % on negative operands is undefined; kg_rem truncates as C and Nim do.
+    if g.tgt == tGlsl: return "kg_rem(" & args[0] & ", " & args[1] & ")"
+    return "(" & args[0] & " % " & args[1] & ")"
   of "not":
     if typeName(n.getTypeInst) == "bool": return "(!" & args[0] & ")"
   of "and":
@@ -465,6 +539,14 @@ proc emitCall(g: var Gen, n: NimNode): string =
     g.fail("`" & $callee & "` is not a device function: " &
       "it has no Nim body and no entry in the function table", n)
   g.helperName(callee, n) & "(" & args.join(", ") & ")"
+
+proc elementRef(g: Gen, base, index: string): string =
+  ## One element of a buffer: a pointer indexed in C, a buffer reference's array in GLSL.
+  if g.tgt == tGlsl: base & ".v[" & index & "]" else: base & "[" & index & "]"
+
+proc isBoolElement(g: Gen, n: NimNode): bool =
+  ## A GLSL store into a bool buffer, whose elements are bytes.
+  g.tgt == tGlsl and n.kind == nnkBracketExpr and typeName(n.getTypeInst) == "bool"
 
 proc emitExpr(g: var Gen, n: NimNode): string =
   let n = unwrap(n)
@@ -489,11 +571,11 @@ proc emitExpr(g: var Gen, n: NimNode): string =
     let target = n.getTypeInst
     let source = n[^1].getTypeInst
     if typeName(source) == "ThreadIndex" and typeName(target) == "int":
-      return "((" & g.cType(target, n) & ")(" & g.emitExpr(n[^1]) & "))"
+      return g.castTo(g.cType(target, n), g.emitExpr(n[^1]))
     let tc = g.cType(target, n)
     let inner = g.emitExpr(n[^1])
     if tc == g.cType(source, n[^1]): inner
-    else: "((" & tc & ")(" & inner & "))"
+    else: g.castTo(tc, inner)
   of nnkBracketExpr:
     let base = n[0]
     let baseType = typeName(base.getTypeInst)
@@ -508,7 +590,10 @@ proc emitExpr(g: var Gen, n: NimNode): string =
         "or `Layout.at`", n)
     # The index without the `[]` templates' `int(...)`: a position fits 32 bits (`Layout` is
     # int32), and the device's address arithmetic stays 32-bit as in the hand-written kernels.
-    g.emitExpr(base) & "[" & g.emitExpr(index[^1]) & "]"
+    let element = g.elementRef(g.emitExpr(base), g.emitExpr(index[^1]))
+    if g.tgt == tGlsl and typeName(n.getTypeInst) == "bool":
+      "(" & element & " != uint8_t(0))"   # a bool buffer holds bytes (Nim's bool)
+    else: element
   of CallNodes - {nnkHiddenCallConv}:
     let call = g.emitCall(n)
     discard g.cType(n.getTypeInst, n)
@@ -620,7 +705,15 @@ proc emitStmt(g: var Gen, n: NimNode, ind: string, res: var string) =
         res.add ind & cty & " " & name & " = " & zeroOf(cty) & ";\n"
         g.emitInto(d[2], name, ind, res)
   of nnkAsgn, nnkFastAsgn:
-    g.emitInto(n[1], g.emitExpr(n[0]), ind, res)
+    if g.isBoolElement(n[0]):
+      let element = g.elementRef(g.emitExpr(n[0][0]), g.emitExpr(n[0][1][^1]))
+      let tmp = "kg_b" & $g.temps
+      inc g.temps
+      res.add ind & "bool " & tmp & " = false;\n"
+      g.emitInto(n[1], tmp, ind, res)
+      res.add ind & element & " = uint8_t(" & tmp & " ? 1u : 0u);\n"
+    else:
+      g.emitInto(n[1], g.emitExpr(n[0]), ind, res)
   of nnkIfStmt, nnkCaseStmt:
     g.emitBranches(n, "", ind, res)
   of nnkReturnStmt:
@@ -637,7 +730,7 @@ proc emitStmt(g: var Gen, n: NimNode, ind: string, res: var string) =
       let floatStore = typeName(n[4].getTypeInst) == "float32"
       let word = g.emitExpr(n[2])
       res.add ind & "if (" & g.emitExpr(n[3]) & (if floatStore: " && " & stored & " == " & stored else: "") &
-        " && " & word & " >= 0) " & g.emitExpr(n[1]) & "[" & word & "] = 1u;\n"
+        " && " & word & " >= 0) " & g.elementRef(g.emitExpr(n[1]), word) & " = 1u;\n"
     else:
       g.fail("a call whose value is unused `" & n.repr & "`", n)
   of nnkWhileStmt, nnkForStmt:
@@ -701,7 +794,10 @@ proc helperName(g: var Gen, callee: NimNode, at: NimNode): string =
     cname = "kg_" & $callee & "_" & $n
     inc n
   g.used.incl cname
-  let prefix = if g.tgt == tMetal: "inline " else: "__device__ inline "
+  let prefix = case g.tgt
+               of tMetal: "inline "
+               of tCuda: "__device__ inline "
+               of tGlsl: ""
   g.defs.add prefix & ret & " " & cname & "(" & ps.join(", ") & ") {\n" &
     "  " & ret & " result = " & zeroOf(ret) & ";\n" & body & "  return result;\n}\n\n"
   g.names[key] = cname
@@ -751,8 +847,16 @@ proc elemC(g: Gen, k: ScalarKind): string =
   case k
   of skFloat32: "float"
   of skInt32: "int"
-  of skUInt32: (if g.tgt == tMetal: "uint" else: "unsigned int")
+  of skUInt32: (if g.tgt == tCuda: "unsigned int" else: "uint")
   of skBool: "bool"
+
+proc glslBuffer(k: ScalarKind): string =
+  ## The prelude's buffer reference type of a buffer's elements.
+  case k
+  of skFloat32: "kg_F32"
+  of skInt32: "kg_I32"
+  of skUInt32: "kg_U32"
+  of skBool: "kg_U8"
 
 proc kernelText(g: var Gen, p: NimNode): (string, seq[KernelParam]) =
   ## One kernel's function; its helpers go to `g.defs`, its needs to `g.need*`.
@@ -763,6 +867,7 @@ proc kernelText(g: var Gen, p: NimNode): (string, seq[KernelParam]) =
   g.emitStmt(p.body, "  ", body)
   let idx = g.cName(index)
   var sig: seq[string]
+  var locals = ""   # GLSL: the parameters read out of the argument block
   var formalNames: Table[string, NimNode]
   for k in 1 ..< p.params.len:
     for j in 0 ..< p.params[k].len - 2: formalNames[$p.params[k][j]] = p.params[k][j]
@@ -783,6 +888,25 @@ proc kernelText(g: var Gen, p: NimNode): (string, seq[KernelParam]) =
         of pkBuffer, pkNanRecord: (if prm.writable: "" else: "const ") & ty & "* " & name
         of pkScalar, pkCount, pkNanWord: ty & " " & name
         of pkLayout: "kg_Layout " & name)
+    of tGlsl:
+      # The argument block holds C's bytes (scalar layout): a buffer is its device address,
+      # a bool one byte.
+      case prm.kind
+      of pkBuffer, pkNanRecord:
+        sig.add "uint64_t " & name
+        locals.add "  " & glslBuffer(prm.elem) & " " & name & " = " & glslBuffer(prm.elem) &
+          "(kg_A." & name & ");\n"
+      of pkScalar, pkNanWord:
+        if prm.elem == skBool:
+          sig.add "uint8_t " & name
+          locals.add "  bool " & name & " = kg_A." & name & " != uint8_t(0);\n"
+        else:
+          sig.add ty & " " & name
+          locals.add "  " & ty & " " & name & " = kg_A." & name & ";\n"
+      of pkCount: sig.add ty & " " & name
+      of pkLayout:
+        sig.add "kg_Layout " & name
+        locals.add "  kg_Layout " & name & " = kg_A." & name & ";\n"
   var text = ""
   case g.tgt
   of tMetal:
@@ -793,10 +917,260 @@ proc kernelText(g: var Gen, p: NimNode): (string, seq[KernelParam]) =
     text.add "extern \"C\" __global__ void " & $p.name & "(" & sig.join(",\n    ") & ") {\n" &
       "  unsigned int " & idx & " = blockIdx.x * blockDim.x + threadIdx.x;\n" &
       "  if (" & idx & " >= kg_count) return;\n" & body & "}\n"
+  of tGlsl:
+    # One entry point per compilation (`main`): the host writes the arguments, in `params`'
+    # order, into memory it pushes the address of as the one push constant.
+    text.add "layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer kg_Args {\n  " &
+      sig.join(";\n  ") & ";\n};\n" &
+      "layout(push_constant, scalar) uniform kg_PushConstants { kg_Args args; } kg_pc;\n" &
+      "void main() {\n" &
+      "  kg_Args kg_A = kg_pc.args;\n" &
+      "  uint " & idx & " = kg_globalId();\n" &
+      "  if (" & idx & " >= kg_A.kg_count) return;\n" & locals & body & "}\n"
   (text, params)
 
+const glslHeader* = """// Compile to SPIR-V with every float add, subtract, multiply and divide decorated
+// NoContraction (CT-7: GLSL has no switch for it), with -DLOCAL_SIZE=<threads>.
+#version 460
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+
+// SignedZeroInfNanPreserve for 32-bit floats: without it a driver may assume no NaN or Inf.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+#ifndef LOCAL_SIZE
+#define LOCAL_SIZE 256
+#endif
+layout(local_size_x = LOCAL_SIZE) in;
+"""
+  ## The start of a standalone GLSL kernel (`<name>Glsl`): the version, the extensions the
+  ## kernels and `glslPrelude` use, the float controls CT-7 needs and the workgroup size.
+
+const glslPrelude* = """// nim-kernel-gen's GLSL definitions.
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer kg_F32 { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer kg_I32 { int v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer kg_U32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 1) buffer kg_U8 { uint8_t v[]; };
+
+struct kg_Layout { int rank; int offset; int dims[6]; int strides[6]; };
+
+int kg_at(kg_Layout l, uint i) {
+  int off = l.offset;
+  uint r = i;
+  for (int k = l.rank - 1; k >= 0; --k) {
+    uint dim = uint(l.dims[k]);
+    off += int(r % dim) * l.strides[k];
+    r /= dim;
+  }
+  return off;
+}
+
+// The thread's index over a one-dimensional launch, which the host may spread over x and y
+// when it has more groups than the device takes in x.
+uint kg_globalId() {
+  return (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * gl_WorkGroupSize.x +
+         gl_LocalInvocationID.x;
+}
+
+// Vulkan allows 2.5 ulp for x / y and derives sqrt from inversesqrt, while CT-7 asks for the
+// correctly rounded results (the CPU's). kg_div and kg_sqrt compute them in integers: the
+// operands' significands as 24-bit integers, the quotient or root by 64-bit integer arithmetic,
+// rounded to nearest even once, by the remainder, and the result's bits put together directly.
+// Zeros, infinities and NaN are told apart by their bits. No hardware division, ldexp or fma is
+// used: Mali divides Inf by the largest float into NaN, and ldexp rounds a subnormal quotient a
+// second time.
+
+// The finite nonzero magnitude with bits u as m * 2^p, m in [2^23, 2^24).
+void kg_significand(uint u, out uint m, out int p) {
+  int e = int(u >> 23);
+  m = u & 0x7FFFFFu;
+  if (e == 0) {
+    p = -149;
+    while (m < 0x800000u) { m <<= 1; p -= 1; }
+  } else {
+    m |= 0x800000u;
+    p = e - 150;
+  }
+}
+
+float kg_div(float a, float b) {
+  uint ua = floatBitsToUint(a);
+  uint ub = floatBitsToUint(b);
+  uint sign = (ua ^ ub) & 0x80000000u;
+  uint xa = ua & 0x7FFFFFFFu;
+  uint xb = ub & 0x7FFFFFFFu;
+  if (xa > 0x7F800000u || xb > 0x7F800000u) return uintBitsToFloat(0x7FC00000u);
+  if (xa == 0x7F800000u) return uintBitsToFloat(xb == 0x7F800000u ? 0x7FC00000u : (sign | 0x7F800000u));
+  if (xb == 0x7F800000u) return uintBitsToFloat(sign);
+  if (xb == 0u) return uintBitsToFloat(xa == 0u ? 0x7FC00000u : (sign | 0x7F800000u));
+  if (xa == 0u) return uintBitsToFloat(sign);
+  uint ma, mb;
+  int pa, pb;
+  kg_significand(xa, ma, pa);
+  kg_significand(xb, mb, pb);
+  // a / b = ((ma << s) / mb) * 2^(pa - pb - s), the quotient in [2^23, 2^24); e is the
+  // biased exponent it has as a normal float.
+  int s = ma >= mb ? 23 : 24;
+  int e = pa - pb - s + 150;
+  // A subnormal result keeps 1 - e bits fewer, so the quotient is taken by mb << shift and
+  // rounded once. From a shift of 25 on, it rounds to zero.
+  int shift = e >= 1 ? 0 : min(1 - e, 26);
+  uint64_t num = uint64_t(ma) << s;
+  uint64_t den = uint64_t(mb) << shift;
+  uint64_t q = num / den;
+  uint64_t r = num - q * den;
+  if (2ul * r > den || (2ul * r == den && (q & 1ul) == 1ul)) q += 1ul;
+  // A subnormal's bits are its significand; one rounded up to 2^23 is the least normal.
+  if (shift > 0) return uintBitsToFloat(sign | uint(q));
+  if (q == 0x1000000ul) { q = 0x800000ul; e += 1; }
+  if (e >= 255) return uintBitsToFloat(sign | 0x7F800000u);
+  return uintBitsToFloat(sign | (uint(e) << 23) | (uint(q) & 0x7FFFFFu));
+}
+
+float kg_sqrt(float x) {
+  uint u = floatBitsToUint(x);
+  if (u == 0u || u == 0x80000000u || u == 0x7F800000u) return x;   // +-0, +Inf
+  if (u > 0x7F800000u) return uintBitsToFloat(0x7FC00000u);          // NaN, negative
+  uint m;
+  int p;
+  kg_significand(u, m, p);
+  // x = X * 2^(p - s) with X = m << s in [2^46, 2^48) and p - s even, so the root is
+  // sqrt(X) * 2^((p - s) / 2) with sqrt(X) in [2^23, 2^24]: always a normal float.
+  int s = ((p - 23) & 1) == 0 ? 23 : 24;
+  uint64_t big = uint64_t(m) << s;
+  int e = (p - s) / 2 + 150;
+  uint64_t r = uint64_t(sqrt(float(big)));   // within a few units of the root
+  // The rounded root R satisfies (2R - 1)^2 < 4X < (2R + 1)^2 (4X is even, never equal).
+  uint64_t four = big << 2;
+  while ((2ul * r + 1ul) * (2ul * r + 1ul) < four) r += 1ul;
+  while (r > 0ul && (2ul * r - 1ul) * (2ul * r - 1ul) > four) r -= 1ul;
+  if (r == 0x1000000ul) { r = 0x800000ul; e += 1; }
+  return uintBitsToFloat((uint(e) << 23) | (uint(r) & 0x7FFFFFu));
+}
+
+// exp, log and tanh in float32 arithmetic, after Cephes' expf, logf and tanhf (Stephen L.
+// Moshier): Mali's own are up to 12 ulp from the true value, outside CT-9's 4 and 5
+// [measured 2026-12-16, Pixel 6]. Every add and multiply is correctly rounded in Vulkan and
+// none is fused (CT-7), which is what Cephes assumes; the special values come from the bits and
+// a power of two is scaled in through the bits.
+
+// 2^n for n in [-126, 127].
+float kg_pow2(int n) { return uintBitsToFloat(uint(n + 127) << 23); }
+
+// z * 2^n for z in [0.5, 2), n in [-152, 129]: one rounding, in the last multiply.
+float kg_scale(float z, int n) {
+  if (n > 127) return (z * kg_pow2(127)) * kg_pow2(n - 127);
+  if (n < -126) return (z * kg_pow2(n + 100)) * kg_pow2(-100);
+  return z * kg_pow2(n);
+}
+
+float kg_exp(float x) {
+  if ((floatBitsToUint(x) & 0x7FFFFFFFu) > 0x7F800000u) return x;   // NaN
+  if (x > 89.0) return uintBitsToFloat(0x7F800000u);
+  if (x < -104.0) return 0.0;
+  // x = n ln 2 + r, |r| <= ln 2 / 2, with ln 2 in two parts so that n * C1 is exact.
+  float z = floor(1.44269504088896341 * x + 0.5);
+  int n = int(z);
+  float r = (x - z * 0.693359375) - z * -2.12194440e-4;
+  float r2 = r * r;
+  float p = (((((1.9875691500e-4 * r + 1.3981999507e-3) * r + 8.3334519073e-3) * r +
+              4.1665795894e-2) * r + 1.6666665459e-1) * r + 5.0000001201e-1) * r2 + r + 1.0;
+  return kg_scale(p, n);
+}
+
+float kg_log(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7FFFFFFFu) == 0u) return uintBitsToFloat(0xFF800000u);   // +-0: -Inf
+  if (u > 0x7F800000u) return uintBitsToFloat(0x7FC00000u);            // NaN, negative
+  if (u == 0x7F800000u) return x;                                      // +Inf
+  uint m;
+  int p;
+  kg_significand(u, m, p);
+  // x = f * 2^e with f = m * 2^-24 in [0.5, 1), then f in [sqrt(1/2), sqrt(2)) - 1.
+  float f = uintBitsToFloat((m & 0x7FFFFFu) | (126u << 23));
+  int e = p + 24;
+  if (f < 0.707106781186547524) {
+    e -= 1;
+    f = (f + f) - 1.0;
+  } else {
+    f = f - 1.0;
+  }
+  float z = f * f;
+  float y = ((((((((7.0376836292e-2 * f - 1.1514610310e-1) * f + 1.1676998740e-1) * f -
+              1.2420140846e-1) * f + 1.4249322787e-1) * f - 1.6668057665e-1) * f +
+              2.0000714765e-1) * f - 2.4999993993e-1) * f + 3.3333331174e-1) * f * z;
+  float fe = float(e);
+  y = y + -2.12194440e-4 * fe;
+  y = y + -0.5 * z;
+  float r = f + y;
+  return r + 0.693359375 * fe;
+}
+
+float kg_tanh(float x) {
+  uint u = floatBitsToUint(x);
+  uint a = u & 0x7FFFFFFFu;
+  if (a > 0x7F800000u) return x;                                        // NaN
+  float sign = (u & 0x80000000u) != 0u ? -1.0 : 1.0;
+  float z = uintBitsToFloat(a);
+  if (z > 44.3614195558365) return sign;                                // tanh is 1 in float32
+  if (z >= 0.625) {
+    float s = kg_exp(z + z);
+    return sign * (1.0 - kg_div(2.0, s + 1.0));
+  }
+  if (a == 0u) return x;                                                // +-0
+  float s = x * x;
+  return ((((-5.70498872745e-3 * s + 2.06390887954e-2) * s - 5.37397155531e-2) * s +
+           1.33314422036e-1) * s - 3.33332819422e-1) * s * x + x;
+}
+
+// IEEE's <, <= and == on floats, computed on the bits: -0 equals +0, NaN compares false.
+// The generated code compares floats only through these (see emitCall).
+bool kg_isnan(uint u) { return (u & 0x7FFFFFFFu) > 0x7F800000u; }
+int kg_order(uint u) { return (u & 0x80000000u) != 0u ? -int(u & 0x7FFFFFFFu) : int(u); }
+bool kg_lt(float a, float b) {
+  uint ua = floatBitsToUint(a);
+  uint ub = floatBitsToUint(b);
+  return !kg_isnan(ua) && !kg_isnan(ub) && kg_order(ua) < kg_order(ub);
+}
+bool kg_le(float a, float b) {
+  uint ua = floatBitsToUint(a);
+  uint ub = floatBitsToUint(b);
+  return !kg_isnan(ua) && !kg_isnan(ub) && kg_order(ua) <= kg_order(ub);
+}
+bool kg_eq(float a, float b) {
+  uint ua = floatBitsToUint(a);
+  uint ub = floatBitsToUint(b);
+  return !kg_isnan(ua) && !kg_isnan(ub) && kg_order(ua) == kg_order(ub);
+}
+
+float kg_copysign(float x, float s) {
+  return uintBitsToFloat((floatBitsToUint(x) & 0x7FFFFFFFu) | (floatBitsToUint(s) & 0x80000000u));
+}
+
+// C's and Nim's remainder (the sign of the dividend); GLSL leaves % on negatives undefined.
+int kg_rem(int a, int b) { return a - (a / b) * b; }
+int64_t kg_rem(int64_t a, int64_t b) { return a - (a / b) * b; }
+uint kg_rem(uint a, uint b) { return a % b; }
+
+float kg_read(float v, inout bool seen) {
+  seen = seen || (v != v);
+  return v;
+}
+"""
+  ## The fixed GLSL definitions every generated kernel and function calls: buffer references
+  ## (`kg_F32`, `kg_I32`, `kg_U32`, `kg_U8`), `kg_Layout` and `kg_at`, `kg_globalId`, the correctly
+  ## rounded `kg_div` and `kg_sqrt`, `kg_exp`, `kg_log` and `kg_tanh` in float32 arithmetic, the
+  ## comparisons `kg_lt`, `kg_le` and `kg_eq` on the bits, `kg_copysign`, `kg_rem` and `kg_read`. A source that takes in `deviceKernels`' or `deviceFunctions`' GLSL puts it
+  ## before them, once, after `glslHeader`'s extensions; its own code may call them too.
+
 proc preamble(g: Gen): string =
-  ## The fixed device definitions the kernels need, each once.
+  ## The fixed device definitions the kernels need, each once. GLSL's are `glslPrelude`.
+  if g.tgt == tGlsl: return
   if g.needLayout:
     let (u, lref) = if g.tgt == tMetal: ("uint", "constant kg_Layout&")
                    else: ("unsigned int", "const kg_Layout&")
@@ -829,6 +1203,8 @@ proc generate(tgt: Target, p: NimNode): (string, seq[KernelParam]) =
   of tCuda:
     src.add "// Compile without --use_fast_math and with --fmad=false --ftz=false\n" &
       "// --prec-div=true --prec-sqrt=true (CT-7).\n\n"
+  of tGlsl:
+    src.add glslHeader & "\n" & glslPrelude
   src.add g.preamble & g.defs & text
   (src, params)
 
@@ -873,6 +1249,7 @@ macro generateKernel(s: typed): untyped =
       "calls the generic helper)", p)
   let (metal, params) = generate(tMetal, p)
   let (cuda, _) = generate(tCuda, p)
+  let (glsl, _) = generate(tGlsl, p)
   let name = $p.name
   # The consts follow the proc's export mark: an exported
   # kernel's consts are exported, as every kernel's were before; one without the
@@ -897,6 +1274,7 @@ macro generateKernel(s: typed): untyped =
         {.localPassC: "-ffp-contract=off".}
   result.add newConstStmt(constName("Metal"), newLit(metal))
   result.add newConstStmt(constName("Cuda"), newLit(cuda))
+  result.add newConstStmt(constName("Glsl"), newLit(glsl))
   result.add newConstStmt(constName("Params"), newLit(params))
 
 proc functionsSource(tgt: Target, fns: NimNode): string =
@@ -920,15 +1298,17 @@ proc functionsSource(tgt: Target, fns: NimNode): string =
   g.defs
 
 macro deviceFunctions*(name: untyped, fns: varargs[typed]): untyped =
-  ## The consts `<name>Metal` and `<name>Cuda`: device definitions of the
+  ## The consts `<name>Metal`, `<name>Cuda` and `<name>Glsl`: device definitions of the
   ## listed scalar procs (and of the procs they call), each named
   ## `kg_<proc name>`, for a hand-written kernel source to call. Like
   ## `deviceKernel`, it stops a*b + c fusing in this module's C;
   ## call it in the module that defines the procs. The source
   ## that includes them must set the CT-7 settings itself (Metal:
-  ## `#pragma METAL fp contract(off)`; CUDA: the NVRTC flags).
+  ## `#pragma METAL fp contract(off)`; CUDA: the NVRTC flags; GLSL: `glslPrelude` before
+  ## them and NoContraction on the compiled SPIR-V).
   let metal = functionsSource(tMetal, fns)
   let cuda = functionsSource(tCuda, fns)
+  let glsl = functionsSource(tGlsl, fns)
   result = newStmtList()
   # The listed procs run on the CPU too: CT-7 for this module.
   result.add quote do:
@@ -936,6 +1316,7 @@ macro deviceFunctions*(name: untyped, fns: varargs[typed]): untyped =
       {.localPassC: "-ffp-contract=off".}
   result.add newConstStmt(postfix(ident($name & "Metal"), "*"), newLit(metal))
   result.add newConstStmt(postfix(ident($name & "Cuda"), "*"), newLit(cuda))
+  result.add newConstStmt(postfix(ident($name & "Glsl"), "*"), newLit(glsl))
 
 proc kernelsSource(tgt: Target, kernels: NimNode): string =
   var g = Gen(tgt: tgt)
@@ -944,19 +1325,27 @@ proc kernelsSource(tgt: Target, kernels: NimNode): string =
     if k.kind != nnkSym or k.getImpl.kind notin {nnkProcDef, nnkFuncDef}:
       error("deviceKernels: `" & k.repr & "` is not one kernel proc", k)
     let (text, _) = g.kernelText(k.getImpl)
-    texts.add text & "\n"
+    if tgt == tGlsl:
+      # One entry point per compilation: the source is compiled with -DK_<name>.
+      texts.add "#ifdef K_" & $k & "\n" & text & "#endif\n\n"
+    else:
+      texts.add text & "\n"
   g.preamble & g.defs & texts
 
 macro deviceKernels*(name: untyped, kernels: varargs[typed]): untyped =
-  ## The consts `<name>Metal` and `<name>Cuda`: the listed `deviceKernel` procs as one
-  ## source fragment, with the helpers and `kg_Layout`/`kg_at`/`kg_read` each defined once,
-  ## and no `#include` or pragma, for a backend's kernel file to take in. The file must set
-  ## the CT-7 settings itself.
+  ## The consts `<name>Metal`, `<name>Cuda` and `<name>Glsl`: the listed `deviceKernel` procs
+  ## as one source fragment, with the helpers and `kg_Layout`/`kg_at`/`kg_read` each defined
+  ## once, and no `#include` or pragma, for a backend's kernel file to take in. The file must
+  ## set the CT-7 settings itself. The GLSL fragment leaves `kg_Layout` and the rest to
+  ## `glslPrelude`, which the file puts before it, and guards each kernel's `main` with
+  ## `#ifdef K_<name>`.
   let metal = kernelsSource(tMetal, kernels)
   let cuda = kernelsSource(tCuda, kernels)
+  let glsl = kernelsSource(tGlsl, kernels)
   result = newStmtList()
   result.add newConstStmt(postfix(ident($name & "Metal"), "*"), newLit(metal))
   result.add newConstStmt(postfix(ident($name & "Cuda"), "*"), newLit(cuda))
+  result.add newConstStmt(postfix(ident($name & "Glsl"), "*"), newLit(glsl))
 
 proc recordNanDrops(p: NimNode): NimNode =
   ## For a kernel with a NaN record and word: every read of a float32 buffer
